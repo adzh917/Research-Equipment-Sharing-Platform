@@ -141,10 +141,17 @@ function headerView() {
 }
 
 function login(returnTo) {
-    const demo = state.me.demo ? `<div class="sample-logins"><span>演示账号一键登录</span>
-        <button type="button" data-demo="researcher">普通用户</button>
-        <button type="button" data-demo="lab">管理单位</button>
-        <button type="button" data-demo="admin">主管部门</button></div>` : "";
+    const demo = state.me.demo ? `<fieldset class="sample-logins">
+        <legend>演示账号一键登录</legend>
+        <div class="sample-login-row"><span>普通用户与主管部门</span>
+            <button type="button" data-demo="researcher">普通用户</button>
+            <button type="button" data-demo="admin">主管部门</button>
+        </div>
+        <div class="sample-login-row"><span>管理单位</span>
+            <button type="button" data-demo="lab">北辰大学</button>
+            <button type="button" data-demo="lab2">海河科研院</button>
+            <button type="button" data-demo="lab3">启明研究所</button>
+        </div></fieldset>` : "";
     modal("登录平台", input("username","账号","",{max:40,extra:'autocomplete="username"'}) +
         input("password","密码","",{type:"password",max:128,extra:'autocomplete="current-password"'}) + demo +
         '<p class="muted">首次使用？ <button class="link-button" type="button" id="register">注册普通用户</button></p>',

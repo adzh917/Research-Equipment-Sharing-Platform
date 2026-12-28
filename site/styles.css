@@ -233,7 +233,9 @@ legend { font-size: .86rem; font-weight: 700; }
 .checks { display: flex; flex-wrap: wrap; gap: 8px; }
 .checks label { display: inline-flex; gap: 4px; align-items: center; }
 .checks input { min-height: auto; width: 16px; height: 16px; accent-color: var(--green); }
-.sample-logins { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; color: var(--muted); font-size: .82rem; }
+.sample-logins { display: grid; gap: 8px; color: var(--muted); font-size: .82rem; }
+.sample-login-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sample-login-row span { flex-basis: 100%; }
 .sample-logins button { border: 1px solid #d6e4d8; background: #f3f7f2; color: var(--green); border-radius: 6px; padding: 5px 8px; }
 .toast { position: fixed; bottom: 18px; right: 18px; max-width: calc(100vw - 36px); z-index: 4; padding: 11px 15px; border-radius: 8px; color: white; background: #173d2f; box-shadow: var(--shadow); opacity: 0; transform: translateY(12px); pointer-events: none; transition: opacity .2s,transform .2s; }
 .toast.visible { opacity: 1; transform: translateY(0); }
