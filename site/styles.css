@@ -193,6 +193,14 @@ details ol { padding-left: 22px; color: var(--muted); font-size: .83rem; line-he
 .pill { display: inline-flex; align-items: center; padding: 4px 8px; font-size: .75rem; line-height: 1.4; border-radius: 100px; background: #ecf0ec; color: #4b5d53; font-weight: 700; white-space: nowrap; }
 .published,.approved,.completed,.local { background: #e5f3e8; color: #245d44; }
 .pending { background: #fff0ce; color: #785413; }
+.expired { background: #edf0ef; color: #515e57; }
+.pager { display: flex; justify-content: center; align-items: center; gap: 12px; margin: 18px 0; font-size: .88rem; }
+#utilization-filter { grid-template-columns: repeat(4,minmax(0,1fr)) auto; }
+#utilization-filter .form-error { grid-column: 1 / -1; }
+.usage-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; margin: 14px 0; }
+.usage-metrics div { display: grid; gap: 4px; padding: 10px; background: var(--soft-green); border-radius: 8px; }
+.usage-metrics b { font-size: 1.35rem; color: var(--green-deep); }
+#booking-preview { font-size: .85rem; color: var(--green-deep); }
 .rejected,.cancelled { background: #f8e8e4; color: #833f33; }
 .national { background: #e6eef8; color: #365775; }
 .table-scroll { overflow: auto; }
@@ -241,6 +249,7 @@ legend { font-size: .86rem; font-weight: 700; }
   .metrics { grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 @media (max-width: 700px) {
+  #utilization-filter { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .wrap { width: calc(100% - 30px); }
   .header-row { flex-wrap: wrap; gap: 0 12px; padding-top: 10px; }
   .header nav { width: 100%; order: 3; margin-left: 0; min-height: 44px; gap: 17px; overflow-x: auto; }

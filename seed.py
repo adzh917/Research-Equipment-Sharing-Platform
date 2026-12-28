@@ -69,6 +69,7 @@ def initialize(db):
         ("石家庄市裕华区 · 科研楼 A 座 406 室", 38.0197, 114.5408)
     ]
     ids = []
+    published_at = stamp(clock().replace(hour=9, minute=0) - timedelta(days=14))
     for code, category, lab, name, model, description, service in DEVICES:
         equip = db.write("INSERT INTO equipment(lab_id,code) VALUES(%s,%s)", lab_ids[lab - 1], code)
         ids.append(equip)
@@ -80,7 +81,7 @@ def initialize(db):
                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'平台预约后由实验室联系',31,'09:00','17:00',
                       'published',%s,%s,%s,%s)""",
             equip, name, category, model, address, lat, lon, description, service,
-            operators[lab - 1], stamp(), admin, stamp()
+            operators[lab - 1], published_at, admin, published_at
         )
 
     past = clock().replace(hour=10, minute=0) - timedelta(days=4)

@@ -145,10 +145,14 @@ class Application(BaseHTTPRequestHandler):
                 "/api/accounts": lambda: management.accounts(account, query),
                 "/api/announcements": management.announcements,
                 "/api/suggestions": lambda: management.suggestions(account),
-                "/api/stats": lambda: management.stats(account),
+                "/api/stats": lambda: management.stats(account, query),
             }
             if path in routes:
                 return routes[path]()
+            match = re.fullmatch(r"/api/(equipment|bookings)/([0-9]{1,10})/(maintenance|events)", path)
+            if match and (match[1], match[3]) in {("equipment", "maintenance"), ("bookings", "events")}:
+                handler = bookings.maintenance if match[1] == "equipment" else bookings.history
+                return handler(account, int(match[2]))
             match = re.fullmatch(r"/api/equipment/([0-9]{1,10})", path)
             if match:
                 return catalog.detail(int(match[1]), query.get("date"))
@@ -174,6 +178,8 @@ class Application(BaseHTTPRequestHandler):
                 return routes[path](account, data)
             handlers = {
                 ("equipment", "book"): bookings.create,
+                ("equipment", "maintenance"): bookings.add_maintenance,
+                ("maintenance", "cancel"): bookings.cancel_maintenance,
                 ("bookings", "status"): bookings.update,
                 ("bookings", "review"): bookings.review,
                 ("submissions", "decision"): catalog.decide,

@@ -8,11 +8,11 @@ const weekdays = ["周一","周二","周三","周四","周五","周六","周日"
 const labels = {
     user:"普通用户", unit:"管理单位", admin:"主管部门", pending:"待审核", approved:"已通过",
     rejected:"已拒绝", completed:"已完成", cancelled:"已取消", published:"已发布",
-    superseded:"已更新", local:"本平台", national:"国家平台"
+    superseded:"已更新", expired:"已过期", local:"本平台", national:"国家平台"
 };
 const icons = {microscope:"⌕",analysis:"◈",materials:"⬡",biology:"✣",measure:"⊞",compute:"▤"};
 const photos = {microscope:"analysis",analysis:"microscope",biology:"analysis"};
-const state = {me:null, meta:null, filter:{}, generation:0, selection:null};
+const state = {me:null, meta:null, filter:{}, generation:0, selection:null, catalogPage:1, bookingPage:1, utilization:{}, bookingDraft:null};
 let toastTimer;
 
 const esc = (value = "") => String(value ?? "").replace(/[&<>"']/g, chr => (
@@ -41,7 +41,7 @@ async function api(path, data) {
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)
     });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "请求失败");
+    if (!response.ok) throw Object.assign(new Error(result.error || "请求失败"), {status:response.status});
     return result;
 }
 
@@ -55,6 +55,17 @@ function toast(message) {
 
 function formData(form) {
     return Object.fromEntries(new FormData(form));
+}
+
+function pager(result) {
+    const pages = Math.max(1,Math.ceil(result.total/result.size));
+    if (pages===1) return "";
+    return `<nav class="pager" aria-label="分页"><button class="btn outline" data-page="${result.page-1}" ${result.page===1 ? "disabled" : ""}>上一页</button>
+        <span>第 ${result.page} / ${pages} 页</span><button class="btn outline" data-page="${result.page+1}" ${result.page===pages ? "disabled" : ""}>下一页</button></nav>`;
+}
+
+function bindPager(root, change) {
+    root.querySelectorAll("[data-page]").forEach(button => button.onclick = () => change(Number(button.dataset.page)));
 }
 
 function bindForm(root, handle) {
@@ -119,6 +130,7 @@ function headerView() {
         try {
             await api("/logout", {});
             state.me.account = null;
+            state.bookingDraft = null;
             if (routeNow() === "catalog") render();
             else location.hash = "catalog";
             toast("已退出登录");
@@ -214,6 +226,7 @@ function catalogView(ticket) {
     const search = main.querySelector("#search");
     const filters = main.querySelector("#filters");
     const refresh = (scroll=false) => {
+        state.catalogPage = 1;
         catalogView(ticket);
         if (scroll) main.querySelector("#results-heading").scrollIntoView({behavior:"smooth"});
     };
@@ -239,11 +252,17 @@ function catalogView(ticket) {
         state.filter = {};
         refresh();
     };
-    api(`/equipment?${qs(chosen)}`).then(rows => {
+    api(`/equipment?${qs({...chosen,page:state.catalogPage})}`).then(result => {
         if (ticket !== state.generation || !results.isConnected) return;
-        main.querySelector("#result-count").textContent = `共 ${rows.length} 台设备`;
-        results.innerHTML = rows.length ? `<div class="equipment-grid">${rows.map(card).join("")}</div>` :
+        state.catalogPage = result.page;
+        main.querySelector("#result-count").textContent = `共 ${result.total} 台设备`;
+        results.innerHTML = result.items.length ? `<div class="equipment-grid">${result.items.map(card).join("")}</div>${pager(result)}` :
             empty("没有符合条件的设备","可以调整关键词、类别或高级筛选条件。");
+        bindPager(results,page => {
+            state.catalogPage = page;
+            catalogView(ticket);
+            main.querySelector("#results-heading").scrollIntoView();
+        });
     }).catch(error => results.innerHTML = empty("设备查询失败",error.message));
 }
 
@@ -282,7 +301,8 @@ async function equipmentView(id, day, ticket) {
             <div><b>${d.date.slice(5)}</b><small>${weekdays[d.weekday]}</small></div><div class="time-blocks">
             ${d.free.map(r => `<button class="slot" data-slot="${d.date}|${r.start}|${r.end}">${r.start}–${r.end} <span>可预约</span></button>`).join("")}
             ${d.reserved.map(r => `<span class="slot occupied">${esc(r.starts.slice(11))}–${esc(r.ends.slice(11))} 已占用</span>`).join("")}
-            ${!d.free.length && !d.reserved.length ? '<span class="muted">无可用时段</span>' : ""}</div></div>`).join("")}</div>
+            ${d.maintenance.map(r => `<span class="slot occupied" title="${esc(r.reason)}">${esc(r.starts.slice(11))}–${esc(r.ends.slice(11))} 维护</span>`).join("")}
+            ${!d.free.length && !d.reserved.length && !d.maintenance.length ? '<span class="muted">无可用时段</span>' : ""}</div></div>`).join("")}</div>
         </section>
         <section class="panel section-panel"><h2>服务评价</h2>${e.reviews.length ? e.reviews.map(r => `
           <article class="review"><span class="rating" aria-label="${r.rating} 星">${"★".repeat(r.rating)}${"☆".repeat(5-r.rating)}</span>
@@ -307,23 +327,41 @@ async function equipmentView(id, day, ticket) {
         if (!current) return login(routeNow());
         if (current.role !== "user") return toast("请使用普通用户账号预约");
         const [date,start,end] = button.dataset.slot.split("|");
-        const today = date === state.me.now.slice(0,10);
-        const minimum = today && start === state.me.now.slice(11) ?
-            new Date(`${date}T${start}:00Z`).getTime() + 60000 : null;
-        const firstTime = minimum ? new Date(minimum).toISOString().slice(11,16) : start;
-        modal("预约设备", `<p class="muted">${esc(e.name)} · ${date} · ${start}–${end}（北京时间）</p><div class="form-grid">` +
-            input("start","开始时间",firstTime,{type:"time",extra:`min="${firstTime}" max="${end}"`}) +
-            input("end","结束时间",end,{type:"time",extra:`min="${firstTime}" max="${end}"`}) + "</div>" +
-            area("purpose","实验与使用目的","",600), "提交预约", async values => {
-                await api(`/equipment/${id}/book`, {starts:`${date}T${values.start}`,ends:`${date}T${values.end}`,purpose:values.purpose});
+        const draft = state.bookingDraft?.id === id ? state.bookingDraft.purpose : "";
+        const hourEnd = start => new Date(new Date(`${date}T${start}:00Z`).getTime()+3600000).toISOString().slice(0,16);
+        modal("预约设备", `<p class="muted">${esc(e.name)} · ${date} · ${start}–${end}（北京时间）</p>` +
+            select("duration","预约时长",[["hour","1 小时（以空闲时段为限）"],["custom","自定义"]],"hour") + '<div class="form-grid">' +
+            input("start","开始时间",start,{type:"time",extra:`min="${start}" max="${end}"`}) +
+            input("end","结束时间",end,{type:"time",extra:`min="${start}" max="${end}"`}) + '</div><output id="booking-preview" aria-live="polite"></output>' +
+            area("purpose","实验与使用目的",draft,600), "提交预约", async values => {
+                if (values.start >= values.end) throw new Error("结束时间须晚于开始时间");
+                try {
+                    await api(`/equipment/${id}/book`, {starts:`${date}T${values.start}`,ends:`${date}T${values.end}`,purpose:values.purpose});
+                } catch (error) {
+                    if (error.status !== 409) throw error;
+                    state.bookingDraft = {id,purpose:values.purpose};
+                    dialog.close();
+                    await render();
+                    toast(`${error.message}。已保留使用目的`);
+                    return;
+                }
+                state.bookingDraft = null;
                 dialog.close();
                 toast("已提交预约，等待管理单位审核");
                 location.hash = "my-bookings";
             });
+        const {duration,start:startField,end:endField} = dialog.querySelector("form").elements;
+        const updatePreview = () => {
+            endField.readOnly = duration.value === "hour";
+            if (endField.readOnly && startField.value) endField.value = [hourEnd(startField.value),`${date}T${end}`].sort()[0].slice(11);
+            dialog.querySelector("#booking-preview").textContent = `实际预约 ${date} ${startField.value}–${endField.value}（北京时间）`;
+        };
+        [duration,startField,endField].forEach(field => field.addEventListener("input",updatePreview));
+        updatePreview();
     });
 }
 
-const unitTabs = [["unit","预约审核"],["unit/equipment","仪器填报"],["unit/labs","实验室管理"]];
+const unitTabs = [["unit","预约审核"],["unit/equipment","仪器填报"],["unit/maintenance","停用维护"],["unit/labs","实验室管理"]];
 const adminTabs = [["admin","数据统计"],["admin/audit","仪器审核"],["admin/accounts","用户管理"],
                    ["admin/units","单位管理"],["admin/news","动态发布"],["suggestions","建议处理"]];
 
@@ -337,11 +375,13 @@ function confirmAction(title, copy, submit, action) {
 
 async function bookingsView(isUnit, ticket) {
     const selected = state.selection?.route === routeNow() ? state.selection.value : "";
-    const rows = await api(`/bookings?${qs({status:selected})}`);
+    const result = await api(`/bookings?${qs({status:selected,page:state.bookingPage})}`);
     if (ticket !== state.generation) return;
+    state.bookingPage = result.page;
+    const rows = result.items;
     const filter = `<div class="toolbar"><label>订单状态 <select id="booking-filter">
-      ${opt(["pending","approved","rejected","completed","cancelled"].map(s => [s,labels[s]]),selected,"全部状态")}
-      </select></label><span class="muted">共 ${rows.length} 笔预约</span></div>`;
+      ${opt(["pending","approved","rejected","completed","cancelled","expired"].map(s => [s,labels[s]]),selected,"全部状态")}
+      </select></label><span class="muted">共 ${result.total} 笔预约</span></div>`;
     const items = rows.map(row => {
         const pending = row.status==="pending";
         const approved = row.status==="approved";
@@ -360,15 +400,29 @@ async function bookingsView(isUnit, ticket) {
           <dl class="record-meta"><div><dt>使用时间</dt><dd>${showDate(row.starts)}–${esc(row.ends.slice(11))}</dd></div>
             <div><dt>${isUnit ? "申请人" : "实验室"}</dt><dd>${esc(isUnit ? row.applicant : row.lab)}</dd></div></dl>
           <p class="preserve">${esc(row.purpose)}</p>
-          ${row.reason ? `<p class="note">拒绝理由 · ${esc(row.reason)}</p>` : ""}
+          ${row.reason ? `<p class="note">${row.status === "rejected" ? "拒绝理由" : "状态说明"} · ${esc(row.reason)}</p>` : ""}
           ${row.rating ? `<p class="note"><span class="rating">${"★".repeat(row.rating)}</span> ${esc(row.comment)}</p>` : ""}
-          <div class="record-footer"><details><summary>处理记录</summary><ol>${row.events.map(event =>
-              `<li>${showDate(event.at)} · ${esc(event.actor)} · ${esc(labels[event.status])}${event.note ? ` · ${esc(event.note)}` : ""}</li>`).join("")}</ol></details>
+          <div class="record-footer"><details data-history="${row.id}"><summary>处理记录</summary><div aria-live="polite"></div></details>
             <div class="actions">${buttons}</div></div></article>`;
     }).join("");
     page(isUnit ? "管理单位工作台" : "我的预约", isUnit ? "审核本单位设备的使用申请，服务结束后确认完成。" : "查看预约进度、取消预约或评价已完成的服务。",
-         filter + (items || empty("暂无预约记录")), isUnit ? tabs(unitTabs,"unit") : "");
+         filter + (items || empty("暂无预约记录")) + pager(result), isUnit ? tabs(unitTabs,"unit") : "");
+    bindPager(main,page => { state.bookingPage = page; render(); window.scrollTo(0,0); });
+    main.querySelectorAll("[data-history]").forEach(details => details.ontoggle = async () => {
+        if (!details.open || details.dataset.loaded) return;
+        const output = details.querySelector("div");
+        details.dataset.loaded = "true";
+        output.textContent = "正在加载…";
+        try {
+            const events = await api(`/bookings/${details.dataset.history}/events`);
+            output.innerHTML = `<ol>${events.map(event => `<li>${showDate(event.at)} · ${esc(event.actor)} · ${esc(labels[event.status])}${event.note ? ` · ${esc(event.note)}` : ""}</li>`).join("")}</ol>`;
+        } catch (error) {
+            delete details.dataset.loaded;
+            output.textContent = `${error.message}。请展开重试。`;
+        }
+    });
     main.querySelector("#booking-filter").onchange = event => {
+        state.bookingPage = 1;
         state.selection = {route:routeNow(),value:event.target.value};
         render();
     };
@@ -548,8 +602,39 @@ async function accountsView(ticket) {
     });
 }
 
+async function maintenanceView(ticket) {
+    const versions = await api("/submissions?status=published");
+    if (ticket !== state.generation) return;
+    const current = versions.find(item => item.equipment_id === state.maintenanceDevice) || versions[0];
+    const records = current ? await api(`/equipment/${current.equipment_id}/maintenance`) : [];
+    if (ticket !== state.generation) return;
+    page("设备停用维护","维护期间暂停设备预约。已有预约受影响时，确认后会取消订单并记录原因。",
+      current ? `<div class="toolbar"><label>选择设备 <select id="maintenance-device">${opt(versions.map(v=>[v.equipment_id,`${v.name} · ${v.code}`]),current.equipment_id)}</select></label>
+      <button class="btn primary push" id="add-maintenance">安排维护</button></div>` + (records.map(row => `<article class="panel record">
+        <div class="record-head"><h3>${showDate(row.starts)} 至 ${showDate(row.ends)}</h3>${status(row.cancelled_at ? "cancelled" : row.ends<=state.me.now ? "completed" : "pending",row.cancelled_at ? "已取消" : row.ends<=state.me.now ? "已结束" : row.starts<=state.me.now ? "维护中" : "待开始")}</div>
+        <p>${esc(row.reason)}</p>${!row.cancelled_at && row.ends>state.me.now ? `<button class="btn outline" data-cancel-window="${row.id}">解除维护</button>` : ""}</article>`).join("") || empty("暂无维护记录")) : empty("暂无已发布设备"),tabs(unitTabs,"unit/maintenance"));
+    if (!current) return;
+    const path = `/equipment/${current.equipment_id}/maintenance`;
+    main.querySelector("#maintenance-device").onchange = event => { state.maintenanceDevice = Number(event.target.value); render(); };
+    main.querySelector("#add-maintenance").onclick = () => {
+        const submit = async values => {
+            const result = await api(path,values);
+            if (result.affected) {
+                modal("确认受影响预约",`<p>确认后将取消以下 ${result.affected.length} 笔预约，并向申请人显示维护原因。</p><ul>${result.affected.map(row => `<li>#${row.id} · ${esc(row.applicant)} · ${showDate(row.starts)}–${esc(row.ends.slice(11))}</li>`).join("")}</ul>`,"确认维护并取消预约",() => submit({...values,confirmed_ids:result.affected.map(row => row.id)}));
+                return;
+            }
+            dialog.close(); toast("已安排维护"); render();
+        };
+        modal("安排设备维护",input("starts","开始时间（北京时间）",state.me.now,{type:"datetime-local"}) +
+          input("ends","结束时间（北京时间）","",{type:"datetime-local"}) + area("reason","维护原因","",460),"保存维护安排",submit);
+    };
+    main.querySelectorAll("[data-cancel-window]").forEach(button => button.onclick = () => confirmAction("解除维护","解除后会重新开放剩余时段，已取消的预约可由申请人重新提交。","解除维护",async () => {
+        await api(`/maintenance/${button.dataset.cancelWindow}/cancel`,{}); toast("已解除维护");
+    }));
+}
+
 async function statsView(ticket) {
-    const stats = await api("/stats");
+    const stats = await api(`/stats?${qs(state.utilization)}`);
     if (ticket !== state.generation) return;
     const summary = [["已发布设备",stats.summary.published],["待审填报",stats.summary.pending],
         ["管理单位",stats.summary.units],["预约总量",stats.summary.bookings],["启用的普通用户",stats.summary.users],
@@ -558,10 +643,23 @@ async function statsView(ticket) {
         rows.map(row => `<div class="bar-row"><div><span>${esc(labels[row.name] || row.name)}</span><b>${row.total}</b></div>
            <div class="bar"><span style="width:${row.total / Math.max(1,...rows.map(r=>r.total))*100}%"></span></div></div>`).join("") :
         empty("暂无统计数据")}</section>`;
+    const usage = stats.utilization;
     page("主管部门工作台","查看设备共享分布、仪器填报和预约服务统计。",
         `<div class="metrics">${summary.map(([label,total]) => `<div class="panel metric"><span>${label}</span><b>${esc(total)}</b></div>`).join("")}</div>
+        <section class="panel section-panel"><h2>设备利用率</h2><form id="utilization-filter" class="filters">
+        ${input("from","开始日期",usage.from,{type:"date",extra:`max="${state.me.now.slice(0,10)}"`})}${input("to","结束日期",usage.to,{type:"date",extra:`max="${state.me.now.slice(0,10)}"`})}
+        <label>管理单位<select name="unit">${opt(units(),state.utilization.unit,"全部单位")}</select></label>
+        <label>类别<select name="category">${opt(categories(),state.utilization.category,"全部类别")}</select></label>
+        <button class="btn primary" type="submit">查询利用率</button><p class="form-error" role="alert"></p></form>
+        <div class="usage-metrics"><div><small>已完成使用小时数</small><b>${usage.completed_hours}</b></div><div><small>开放小时数</small><b>${usage.open_hours}</b></div><div><small>设备利用率</small><b>${usage.percent===null ? "—" : `${usage.percent}%`}</b></div></div>
+        <p class="muted">按北京时间统计。开放时长扣除维护时段，使用时长按已完成预约计算。</p></section>
         <div class="charts">${chart("设备类别分布",stats.categories)}${chart("城市设备分布",stats.cities)}
         ${chart("单位设备分布",stats.units)}${chart("预约状态",stats.bookings)}</div>`,tabs(adminTabs,"admin"));
+    bindForm(main,values => {
+        if (values.from > values.to || (Date.parse(values.to)-Date.parse(values.from))/86400000 >= 366) throw new Error("请选择长度不超过 366 天的有效日期范围");
+        state.utilization = values;
+        return render();
+    });
 }
 
 async function announcementsView(isAdmin,ticket) {
@@ -644,6 +742,7 @@ async function render() {
             "my-bookings":["user",() => bookingsView(false,ticket)],
             "unit":["unit",() => bookingsView(true,ticket)],
             "unit/equipment":["unit",() => submissionsView(false,ticket)],
+            "unit/maintenance":["unit",() => maintenanceView(ticket)],
             "unit/labs":["unit",() => unitsOrLabsView(false,ticket)],
             "admin":["admin",() => statsView(ticket)],
             "admin/audit":["admin",() => submissionsView(true,ticket)],
@@ -660,6 +759,7 @@ async function render() {
 }
 
 window.addEventListener("hashchange", () => {
+    state.bookingPage = 1;
     if (dialog.open) dialog.close();
     window.scrollTo(0,0);
     render();

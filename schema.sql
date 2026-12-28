@@ -105,6 +105,23 @@ CREATE TABLE IF NOT EXISTS booking_events (
     FOREIGN KEY(actor_id) REFERENCES accounts(id)
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS maintenance_windows (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    equipment_id INT NOT NULL,
+    starts CHAR(16) NOT NULL,
+    ends CHAR(16) NOT NULL,
+    reason VARCHAR(500) NOT NULL,
+    created_by INT NOT NULL,
+    created_at CHAR(16) NOT NULL,
+    cancelled_by INT,
+    cancelled_at CHAR(16),
+    FOREIGN KEY(equipment_id) REFERENCES equipment(id),
+    FOREIGN KEY(created_by) REFERENCES accounts(id),
+    FOREIGN KEY(cancelled_by) REFERENCES accounts(id),
+    CHECK(ends > starts),
+    INDEX ix_maintenance_calendar(equipment_id,cancelled_at,starts,ends)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS reviews (
     booking_id INT PRIMARY KEY,
     rating TINYINT NOT NULL CHECK(rating BETWEEN 1 AND 5),

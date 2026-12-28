@@ -59,6 +59,12 @@ class PlatformTest(unittest.TestCase):
         record = self.public.call("/register", {"username": name, "password": PASSWORD, "name": "验收用户"})
         return Client(name), record["id"], name
 
+    def demo_database(self):
+        log = (DATA / "mysql.log").read_text(encoding="utf-8", errors="replace")
+        port = int(re.findall(r"port: (\d+)  MySQL Community", log)[-1])
+        secret = json.loads((DATA / "mysql-credentials.json").read_text(encoding="utf-8"))["app"]
+        return connection(port=port, user="research_app", database="research_share", password=secret)
+
     def test_01_catalog_search_location_and_calendar(self):
         devices = self.public.call("/equipment")
         self.assertGreaterEqual(len(devices), 6)
@@ -146,10 +152,7 @@ class PlatformTest(unittest.TestCase):
         self.assertEqual(detail["schedule"][0]["free"], [{"start": "09:00", "end": "10:00"}, {"start": "11:00", "end": "17:00"}])
 
         # Advance the test order into the past so that the real completion endpoint can be exercised.
-        log = (DATA / "mysql.log").read_text(encoding="utf-8", errors="replace")
-        port = int(re.findall(r"port: (\d+)  MySQL Community", log)[-1])
-        secret = json.loads((DATA / "mysql-credentials.json").read_text(encoding="utf-8"))["app"]
-        with connection(port=port, user="research_app", database="research_share", password=secret) as conn:
+        with self.demo_database() as conn:
             db = Database(conn)
             db.write("UPDATE bookings SET starts=%s,ends=%s WHERE id=%s", stamp(clock() - timedelta(hours=2)),
                      stamp(clock() - timedelta(hours=1)), winner)
@@ -187,6 +190,83 @@ class PlatformTest(unittest.TestCase):
         self.admin.call(f"/suggestions/{feedback}/respond",{"action":"forward","note":"验收登记凭证"})
         entry = next(row for row in self.user.call("/suggestions") if row["id"] == feedback)
         self.assertTrue(entry["reply"] and entry["forwarded_at"])
+
+    def test_06_maintenance_blocks_booking_and_availability(self):
+        equip = self.public.call("/equipment?q=SM-001")[0]["equipment_id"]
+        day = clock().date()
+        day += timedelta(days=14 - day.weekday())
+        order_path = f"/equipment/{equip}/book"
+        maintenance_path = f"/equipment/{equip}/maintenance"
+        values = {"starts":f"{day}T10:00", "ends":f"{day}T11:00", "purpose":"设备维护验收"}
+        booking = self.user.call(order_path, values)["id"]
+        self.unit.call(f"/bookings/{booking}/status", {"action":"approve"})
+        block = {"starts": f"{day}T09:00", "ends": f"{day + timedelta(days=1)}T17:00", "reason":"校准"}
+        preview = self.unit.call(maintenance_path, block)
+        self.assertEqual([row["id"] for row in preview["affected"]], [booking])
+        self.other_unit.call(maintenance_path, block, status=403)
+        self.assertEqual(self.unit.call(maintenance_path), [])
+        result = self.unit.call(maintenance_path, block | {"confirmed_ids":[booking]})
+        self.assertEqual(result["cancelled_count"], 1)
+        self.user.call(order_path, values, status=409)
+        chart = self.public.call(f"/equipment/{equip}?date={day}")["schedule"]
+        self.assertEqual([item["free"] for item in chart[:2]], [[], []])
+        self.assertEqual(self.public.call(f"/equipment?q=SM-001&date={day}&page=1")["total"], 0)
+        history = self.user.call(f"/bookings/{booking}/events")
+        self.assertEqual(history[-1]["status"], "cancelled")
+        self.assertIn("校准", history[-1]["note"])
+        self.unit.call(f"/maintenance/{result['id']}/cancel", {})
+        self.assertEqual(self.public.call(f"/equipment?q=SM-001&date={day}&page=1")["total"], 1)
+
+    def test_07_pagination_and_expired_booking_history(self):
+        equip = self.public.call("/equipment?q=SM-001")[0]["equipment_id"]
+        first = self.public.call("/equipment?page=1&size=2")
+        second = self.public.call("/equipment?page=2&size=2")
+        self.assertEqual(first["total"], second["total"])
+        self.assertEqual(len(first["items"]), 2)
+        self.assertLess(first["items"][-1]["equipment_id"], second["items"][0]["equipment_id"])
+        day = clock().date()
+        day += timedelta(days=21 - day.weekday())
+        booking = self.user.call(f"/equipment/{equip}/book",
+            {"starts":f"{day}T10:00", "ends":f"{day}T11:00", "purpose":"过期订单验收"})["id"]
+        with self.demo_database() as conn:
+            Database(conn).write("UPDATE bookings SET starts=%s,ends=%s WHERE id=%s",
+                stamp(clock() - timedelta(hours=2)), stamp(clock() - timedelta(hours=1)), booking)
+            conn.commit()
+        page = self.user.call("/bookings?status=expired&page=1&size=1")
+        self.assertEqual(page["items"][0]["id"], booking)
+        self.assertEqual(page["items"][0]["status"], "expired")
+        self.assertNotIn("events", page["items"][0])
+        self.assertFalse(any(row["id"] == booking for row in self.unit.call("/bookings?status=pending")))
+        self.assertEqual(self.user.call(f"/bookings/{booking}/events")[-1]["status"], "expired")
+        self.other_unit.call(f"/bookings/{booking}/events", status=403)
+        self.unit.call(f"/bookings/{booking}/status", {"action":"approve"}, status=409)
+
+    def test_08_historical_utilization_deducts_maintenance(self):
+        equip = self.public.call("/equipment?q=SM-001")[0]
+        day = clock().date()
+        day -= timedelta(days=day.weekday() + 7)
+        begins = str(day - timedelta(days=1)) + "T09:00"
+        with self.demo_database() as conn:
+            db = Database(conn)
+            user = db.one("SELECT id FROM accounts WHERE username='researcher'")["id"]
+            operator = db.one("SELECT id FROM accounts WHERE username='lab'")["id"]
+            keys = equip["equipment_id"], user, f"{day}T11:00", f"{day}T13:00", begins
+            booking = db.write("""INSERT INTO bookings(equipment_id,user_id,starts,ends,purpose,status,created_at)
+                VALUES(%s,%s,%s,%s,'利用率验收','completed',%s)""", *keys)
+            window = db.write("""INSERT INTO maintenance_windows(equipment_id,starts,ends,reason,created_by,created_at,cancelled_at)
+                VALUES(%s,%s,%s,'历史维护',%s,%s,%s)""", equip["equipment_id"],
+                f"{day}T09:00", f"{day}T11:00", operator, begins, f"{day}T10:00")
+            conn.commit()
+            try:
+                filters = urlencode({"from": day, "to": day, "category": equip["category_id"], "unit": equip["unit_id"]})
+                usage = self.admin.call("/stats?" + filters)["utilization"]
+                self.assertEqual(usage["open_hours"], 7)
+                self.assertEqual(usage["completed_hours"], 2)
+                self.assertEqual(usage["percent"], 28.57)
+            finally:
+                db.write("DELETE FROM maintenance_windows WHERE id=%s", window)
+                db.write("DELETE FROM bookings WHERE id=%s", booking)
+                conn.commit()
 
 
 if __name__ == "__main__":

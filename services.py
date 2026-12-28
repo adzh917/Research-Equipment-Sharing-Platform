@@ -3,7 +3,11 @@ import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
-from db import clock, password_hash, stamp
+from db import clock, stamp
+
+UNAVAILABLE = """SELECT equipment_id,starts,ends FROM bookings WHERE status='approved'
+                 UNION ALL
+                 SELECT equipment_id,starts,ends FROM maintenance_windows WHERE cancelled_at IS NULL"""
 
 
 class Problem(Exception):
@@ -51,6 +55,25 @@ def day_value(text):
         raise Problem("请选择有效的日期") from None
 
 
+def pagination(query):
+    if "page" not in query and "size" not in query:
+        return None
+    return (number(query, "page", "页码", highest=1_000_000) if "page" in query else 1,
+            number(query, "size", "每页数量", highest=100) if "size" in query else 12)
+
+
+def page_result(db, paging, columns, source, order, params, *, prefix="", prefix_params=(), order_params=()):
+    select = prefix + "SELECT " + columns + source + " ORDER BY " + order
+    args = (*prefix_params, *params)
+    if paging is None:
+        return db.all(select, *args, *order_params)
+    page, size = paging
+    total = db.one(prefix + "SELECT COUNT(*) AS total" + source, *args)["total"]
+    page = min(page, max(1, (total + size - 1) // size))
+    items = db.all(select + " LIMIT %s OFFSET %s", *args, *order_params, size, (page - 1) * size)
+    return {"items": items, "total": total, "page": page, "size": size}
+
+
 def time_value(text):
     try:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", text):
@@ -75,6 +98,7 @@ class Catalog:
 
     def search(self, query):
         filters, params = [], []
+        prefix, prefix_params = "", ()
         keyword = field(query, "q", "关键词", 100, optional=True)
         for term in keyword.split():
             escaped = term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
@@ -92,36 +116,40 @@ class Catalog:
                 raise Problem("请选择未来 90 天内的日期")
             filters.append("(p.weekdays & %s) > 0")
             params.append(1 << day.weekday())
-            threshold = clock().strftime("%H:%M") if day == clock().date() else "00:00"
-            filters.append("""p.closes > GREATEST(p.opens,%s) AND NOT EXISTS (
-                SELECT 1 FROM bookings b WHERE b.equipment_id=p.equipment_id AND b.status='approved'
-                AND b.starts <= CONCAT(%s,'T',GREATEST(p.opens,%s))
-                AND b.ends >= CONCAT(%s,'T',p.closes))""")
-            params.extend([threshold, day.isoformat(), threshold, day.isoformat()])
-            # Several adjacent bookings can also cover an entire day.
-            ranges = self.db.all(
-                """SELECT equipment_id,starts,ends FROM bookings
-                   WHERE status='approved' AND starts >= %s AND starts < %s ORDER BY starts""",
-                f"{day}T00:00", f"{day + timedelta(days=1)}T00:00"
-            )
-        else:
-            day, threshold, ranges = None, "", []
+            threshold = (clock() + timedelta(minutes=1)).strftime("%H:%M") if day == clock().date() else "00:00"
+            if day == clock().date() and threshold == "00:00":
+                threshold = "24:00"
+            prefix = f"""WITH blocks AS (
+                SELECT equipment_id,starts,ends FROM ({UNAVAILABLE}) t WHERE starts < %s AND ends > %s
+            ), candidates AS (
+                SELECT equipment_id, CONCAT(%s,'T',GREATEST(opens,%s)) AS at_time FROM published_equipment
+                UNION ALL SELECT equipment_id,ends FROM blocks
+            ) """
+            prefix_params = (f"{day + timedelta(days=1)}T00:00", f"{day}T00:00", str(day), threshold)
+            filters.append("""EXISTS (SELECT 1 FROM candidates a WHERE a.equipment_id=p.equipment_id
+                AND a.at_time >= CONCAT(%s,'T',GREATEST(p.opens,%s)) AND a.at_time < CONCAT(%s,'T',p.closes)
+                AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.equipment_id=p.equipment_id
+                                AND b.starts <= a.at_time AND b.ends > a.at_time))""")
+            params.extend([str(day), threshold, str(day)])
         where = " WHERE " + " AND ".join(filters) if filters else ""
-        rows = self.db.all(
-            """SELECT p.*, COALESCE(s.completed,0) AS completed,
-                      COALESCE(s.review_count,0) AS review_count,s.rating
-               FROM published_equipment p LEFT JOIN (
-                   SELECT b.equipment_id,COUNT(*) AS completed,COUNT(r.rating) AS review_count,ROUND(AVG(r.rating),1) AS rating
-                   FROM bookings b LEFT JOIN reviews r ON r.booking_id=b.id
-                   WHERE b.status='completed' GROUP BY b.equipment_id
-               ) s ON s.equipment_id=p.equipment_id""" + where + " ORDER BY p.equipment_id", *params
+        result = page_result(
+            self.db, pagination(query), "p.*", " FROM published_equipment p" + where,
+            "p.equipment_id", params, prefix=prefix, prefix_params=prefix_params
         )
-        if not day:
-            return rows
-        periods = {}
-        for row in ranges:
-            periods.setdefault(row["equipment_id"], []).append(row)
-        return [row for row in rows if self.free_ranges(row, periods.get(row["equipment_id"], []), threshold)]
+        rows = result if isinstance(result, (list, tuple)) else result["items"]
+        if rows:
+            ids = ",".join(["%s"] * len(rows))
+            totals = self.db.all(
+                """SELECT b.equipment_id,COUNT(*) AS completed,COUNT(r.rating) AS review_count,
+                          ROUND(AVG(r.rating),1) AS rating
+                   FROM bookings b LEFT JOIN reviews r ON r.booking_id=b.id
+                   WHERE b.status='completed' AND b.equipment_id IN (""" + ids + ") GROUP BY b.equipment_id",
+                *(row["equipment_id"] for row in rows)
+            )
+            indexed = {row["equipment_id"]: row for row in totals}
+            for row in rows:
+                row.update(indexed.get(row["equipment_id"], {"completed": 0, "review_count": 0, "rating": None}))
+        return result
 
     @staticmethod
     def free_ranges(equip, reserved, earliest="00:00"):
@@ -150,13 +178,28 @@ class Catalog:
             """SELECT starts,ends FROM bookings WHERE equipment_id=%s AND status='approved'
                AND starts >= %s AND starts < %s ORDER BY starts""", equipment_id, f"{first}T00:00", f"{last}T00:00"
         )
+        maintenance = self.db.all(
+            """SELECT starts,ends,reason FROM maintenance_windows WHERE equipment_id=%s AND cancelled_at IS NULL
+               AND starts < %s AND ends > %s ORDER BY starts""", equipment_id, f"{last}T00:00", f"{first}T00:00"
+        )
         schedule = []
         for offset in range((last - first).days):
             day = first + timedelta(days=offset)
             iso = day.isoformat()
             reserved = [b for b in booked if b["starts"].startswith(iso)]
-            free = self.free_ranges(equip, reserved, clock().strftime("%H:%M") if today == day else "00:00")
-            schedule.append({"date": iso, "weekday": day.weekday(), "reserved": reserved,
+            midnight, next_day = f"{iso}T00:00", f"{day + timedelta(days=1)}T00:00"
+            blocked = [
+                {"starts": max(m["starts"], midnight),
+                 "ends": min(m["ends"], next_day) if m["ends"] < next_day else f"{iso}T24:00",
+                 "reason": m["reason"]}
+                for m in maintenance if m["starts"] < next_day and m["ends"] > midnight
+            ]
+            occupied = sorted(reserved + blocked, key=lambda row: row["starts"])
+            earliest = (clock() + timedelta(minutes=1)).strftime("%H:%M") if today == day else "00:00"
+            if today == day and earliest == "00:00":
+                earliest = "24:00"
+            free = self.free_ranges(equip, occupied, earliest)
+            schedule.append({"date": iso, "weekday": day.weekday(), "reserved": reserved, "maintenance": blocked,
                              "free": free if equip["weekdays"] & (1 << day.weekday()) else []})
         equip["schedule"] = schedule
         equip["completed"] = self.db.one(
