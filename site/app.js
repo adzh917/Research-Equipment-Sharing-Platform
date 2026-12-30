@@ -120,6 +120,7 @@ function headerView() {
         <a class="brand" href="#catalog">${heroIcon}<span><b>仪享</b><small>科研设备共享平台</small></span></a>
         <nav aria-label="主导航">${linked("catalog","仪器大厅",["catalog","equipment"].includes(current))}
           ${linked("announcements","平台动态",current==="announcements")}
+          ${linked("assistant","AI 助手",current==="assistant")}
           ${account ? linked(workspace,account.role==="user" ? "我的预约" : "工作台",current===workspace) : ""}
           ${account ? linked("suggestions","建议反馈",current==="suggestions") : ""}</nav>
         <div class="identity">${account ? `<span class="user-label"><small>${labels[account.role]}</small><b>${esc(account.name)}</b></span>
@@ -746,6 +747,7 @@ async function render() {
             return;
         }
         const handlers = {
+            "assistant":[role,() => assistantView()],
             "my-bookings":["user",() => bookingsView(false,ticket)],
             "unit":["unit",() => bookingsView(true,ticket)],
             "unit/equipment":["unit",() => submissionsView(false,ticket)],
@@ -772,3 +774,78 @@ window.addEventListener("hashchange", () => {
     render();
 });
 render();
+
+function assistantView() {
+    const kind = state.me.account.role;
+    const examples = kind === "unit" ? [
+        "明天上午9点到11点安排本单位设备维护，原因是定期校准",
+        "帮我查看本单位预约"
+    ] : kind === "user" ? [
+        "我想观察金属表面的微观形貌，推荐设备",
+        "帮我预约 SM-001，下周一上午10点，用1小时，目的是观察金属表面形貌",
+        "SM-001 最近什么时候可以预约？", "查看我的预约"
+    ] : ["怎样审核并发布设备？", "设备利用率如何计算？"];
+    page("AI 助手", "用自然语言查找设备、查询开放时间或准备操作。请勿输入个人隐私或未公开的实验数据。",
+        `<section class="panel section-panel assistant-panel">
+            <form class="form" id="assistant-form">
+                ${area("message","你想做什么？","",600)}
+                <div class="actions assistant-examples">${examples.map(example => `<button type="button" class="btn outline" data-example="${esc(example)}">${esc(example)}</button>`).join("")}</div>
+                <p class="form-error" role="alert"></p><div class="actions end"><button type="submit" class="btn primary">发送</button></div>
+            </form>
+            <div id="assistant-result" aria-live="polite"></div>
+        </section>`);
+    const container = main.querySelector(".assistant-panel");
+    const output = container.querySelector("#assistant-result");
+    container.querySelectorAll("[data-example]").forEach(button => button.onclick = () => {
+        const field = container.querySelector("[name=message]");
+        field.value = button.dataset.example;
+        field.focus();
+    });
+    bindForm(container, async values => {
+        output.textContent = "正在查询目录并整理需求…";
+        try {
+            const result = await api("/assistant",values);
+            if (output.isConnected) showAssistantResult(output,result);
+        } catch (error) {
+            output.textContent = "";
+            throw error;
+        }
+    });
+}
+
+function showAssistantResult(output,result) {
+    output.innerHTML = `<p class="preserve">${esc(result.reply)}</p>
+        ${result.equipment.length ? `<ul>${result.equipment.map(e=>`<li><a class="inline-link" href="#equipment/${e.equipment_id}">${esc(e.name)} · ${esc(e.code)}</a> <small class="muted">${esc(e.unit)} · ${esc(e.city)}</small></li>`).join("")}</ul>` : ""}
+        ${result.availability ? `<p><b>平台查到的开放时段（北京时间）</b></p>${result.availability.length ?
+            `<ul>${result.availability.map(day=>`<li>${day.date} · ${day.free.map(slot=>`${slot.start}–${slot.end}`).join("、")}</li>`).join("")}</ul>` :
+            `<p class="muted">${result.availability_date ? `${esc(result.availability_date)} 暂无可预约时段。` : "未来一周暂无可预约时段。"}</p>`}` : ""}
+        ${result.link ? `<a class="btn outline" href="#${esc(result.link)}">打开预约列表</a>` : ""}
+        ${result.draft && result.equipment.length ? `<button type="button" class="btn primary" id="assistant-draft">检查并填写${result.draft.intent==="book" ? "预约" : "维护"}草稿</button>` : ""}`;
+    output.querySelector("#assistant-draft")?.addEventListener("click",()=>assistantDraft(result.draft,result.equipment));
+}
+
+function assistantDraft(draft,equipment) {
+    const booking = draft.intent === "book";
+    const submit = async values => {
+        const {equipment_id,purpose,starts,ends,confirmed_ids} = values;
+        if (starts >= ends) throw new Error("结束时间须晚于开始时间");
+        const path = `/equipment/${equipment_id}/${booking ? "book" : "maintenance"}`;
+        const result = await api(path,booking ? {starts,ends,purpose} : {starts,ends,reason:purpose,confirmed_ids});
+        if (result.affected) {
+            modal("确认受影响预约",`<p>此次维护会取消以下预约，并向申请人显示维护原因。</p><ul>
+              ${result.affected.map(row=>`<li>#${row.id} · ${esc(row.applicant)} · ${showDate(row.starts)}–${esc(row.ends.slice(11))}</li>`).join("")}</ul>`,
+              "确认维护并取消预约",()=>submit({...values,confirmed_ids:result.affected.map(row=>row.id)}));
+            return;
+        }
+        dialog.close();
+        toast(booking ? `预约 #${result.id} 已提交，等待审核` : `维护 #${result.id} 已登记`);
+        if (!booking) state.maintenanceDevice = Number(equipment_id);
+        location.hash = booking ? "my-bookings" : "unit/maintenance";
+    };
+    modal(booking ? "确认预约草稿" : "确认维护草稿",
+        select("equipment_id","设备",equipment.map(e=>[e.equipment_id,`${e.name} · ${e.code}`]),draft.equipment_id,"请选择设备") +
+        `<div class="form-grid">${input("starts","开始时间（北京时间）",draft.starts,{type:"datetime-local"})}
+          ${input("ends","结束时间（北京时间）",draft.ends,{type:"datetime-local"})}</div>` +
+        area("purpose",booking ? "使用目的" : "维护原因",draft.purpose,booking ? 600 : 460),
+        booking ? "确认提交预约" : "确认安排维护",submit);
+}

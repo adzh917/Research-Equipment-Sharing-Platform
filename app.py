@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import pymysql
 
 from bookings import Bookings
+from assistant_service import Assistant
 from db import ROOT, Database, connection, install, password_matches, stamp
 from management import Management
 from services import Catalog, Problem, role
@@ -157,6 +158,9 @@ class Application(BaseHTTPRequestHandler):
             if match:
                 return catalog.detail(int(match[1]), query.get("date"))
         elif method == "POST":
+            if path == "/api/assistant":
+                role(account, "user", "unit", "admin")
+                return Assistant(db, catalog).run(account, data)
             if path == "/api/login":
                 return self.login(db, data)
             if path == "/api/register":
